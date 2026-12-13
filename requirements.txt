@@ -1,0 +1,12 @@
+# Core Computer Vision & Deep Learning
+opencv-python>=4.10.0
+ultralytics>=8.3.0
+lap>=0.5.12
+numpy>=2.0.0
+
+# Data & Visualization
+pandas>=2.2.0
+matplotlib>=3.9.0
+
+# Web Dashboard
+streamlit>=1.40.0
