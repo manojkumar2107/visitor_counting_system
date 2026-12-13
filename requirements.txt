@@ -7,6 +7,7 @@ numpy>=2.0.0
 # Data & Visualization
 pandas>=2.2.0
 matplotlib>=3.9.0
+plotly>=5.20.0
 
 # Web Dashboard
 streamlit>=1.40.0

@@ -71,6 +71,8 @@ class VisitorDatabase:
                     total_movements INTEGER DEFAULT 0,
                     entry_exit_ratio REAL,
                     max_detected_density INTEGER DEFAULT 0,
+                    inconsistency_count INTEGER DEFAULT 0,
+                    confidence_threshold REAL DEFAULT 0.4,
                     processing_time_seconds REAL DEFAULT 0.0,
                     total_frames_processed INTEGER DEFAULT 0,
                     average_processing_fps REAL DEFAULT 0.0,
@@ -136,6 +138,8 @@ class VisitorDatabase:
                     "total_movements": "INTEGER DEFAULT 0",
                     "entry_exit_ratio": "REAL",
                     "max_detected_density": "INTEGER DEFAULT 0",
+                    "inconsistency_count": "INTEGER DEFAULT 0",
+                    "confidence_threshold": "REAL DEFAULT 0.4",
                     "processing_time_seconds": "REAL DEFAULT 0.0",
                     "total_frames_processed": "INTEGER DEFAULT 0",
                     "average_processing_fps": "REAL DEFAULT 0.0",
@@ -159,6 +163,7 @@ class VisitorDatabase:
         duration_seconds: float = 0.0,
         processed_video_path: str = "",
         initial_occupancy: int = 0,
+        confidence_threshold: float = 0.4,
     ) -> int:
         """Create a new video processing session and return its ID."""
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -169,9 +174,9 @@ class VisitorDatabase:
                 INSERT INTO sessions (
                     video_name, fps, resolution, duration_seconds,
                     initial_occupancy, current_occupancy, peak_occupancy,
-                    lowest_occupancy, processed_video_path, created_at
+                    lowest_occupancy, confidence_threshold, processed_video_path, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     video_name,
@@ -182,6 +187,7 @@ class VisitorDatabase:
                     init_occ,
                     init_occ,
                     init_occ,
+                    float(confidence_threshold),
                     processed_video_path,
                     created_at,
                 ),
@@ -203,6 +209,8 @@ class VisitorDatabase:
         total_movements: Optional[int] = None,
         entry_exit_ratio: Optional[float] = None,
         max_detected_density: Optional[int] = None,
+        inconsistency_count: Optional[int] = None,
+        confidence_threshold: Optional[float] = None,
         processing_time_seconds: Optional[float] = None,
         total_frames_processed: Optional[int] = None,
         average_processing_fps: Optional[float] = None,
@@ -224,6 +232,14 @@ class VisitorDatabase:
             "entry_exit_ratio": float(entry_exit_ratio) if entry_exit_ratio is not None else None,
             "max_detected_density": (
                 int(max_detected_density) if max_detected_density is not None else None
+            ),
+            "inconsistency_count": (
+                int(inconsistency_count) if inconsistency_count is not None else None
+            ),
+            "confidence_threshold": (
+                round(float(confidence_threshold), 2)
+                if confidence_threshold is not None
+                else None
             ),
             "processing_time_seconds": (
                 round(float(processing_time_seconds), 3)
@@ -409,7 +425,7 @@ class VisitorDatabase:
                        initial_occupancy, total_entries, total_exits, current_occupancy,
                        peak_occupancy, peak_occupancy_time, lowest_occupancy,
                        net_footfall, total_movements, entry_exit_ratio,
-                       max_detected_density, processing_time_seconds,
+                       max_detected_density, inconsistency_count, confidence_threshold, processing_time_seconds,
                        total_frames_processed, average_processing_fps,
                        processed_video_path, created_at
                 FROM sessions
@@ -427,7 +443,7 @@ class VisitorDatabase:
                        initial_occupancy, total_entries, total_exits, current_occupancy,
                        peak_occupancy, peak_occupancy_time, lowest_occupancy,
                        net_footfall, total_movements, entry_exit_ratio,
-                       max_detected_density, processing_time_seconds,
+                       max_detected_density, inconsistency_count, confidence_threshold, processing_time_seconds,
                        total_frames_processed, average_processing_fps,
                        processed_video_path, created_at
                 FROM sessions
@@ -437,51 +453,118 @@ class VisitorDatabase:
             ).fetchone()
             return dict(row) if row else None
 
-    def get_statistics(self, session_id: Optional[int] = None) -> Dict:
-        """Return complete visitor analytics computed from stored events and session records."""
-        if session_id is not None:
-            session = self.get_session(session_id)
-            events = list(reversed(self.get_all_events(session_id=session_id)))
-            initial_occ = int(session.get("initial_occupancy", 0) or 0) if session else 0
-        else:
-            session = None
-            sessions = self.get_all_sessions()
-            events = list(reversed(self.get_all_events()))
-            initial_occ = sum(int(s.get("initial_occupancy", 0) or 0) for s in sessions)
-
-        total_entries = sum(1 for e in events if e["event_type"] == "entry")
-        total_exits = sum(1 for e in events if e["event_type"] == "exit")
-        net_footfall = total_entries - total_exits
-        total_movements = total_entries + total_exits
-        current_occupancy = initial_occ + net_footfall
-        entry_exit_ratio = (
-            round(total_entries / total_exits, 2) if total_exits > 0 else None
-        )
-
-        # Reconstruct peak/lowest occupancy directly from actual processed events
+    @staticmethod
+    def _compute_single_session_metrics(session: Optional[Dict], events_asc: List[Dict]) -> Dict:
+        """Compute chronological occupancy, peak/lowest, and inconsistency warnings for one session."""
+        initial_occ = int(session.get("initial_occupancy", 0) or 0) if session else 0
         running_occ = initial_occ
         peak_occ = initial_occ
         lowest_occ = initial_occ
         peak_time = "00:00"
-        for ev in events:
-            running_occ += 1 if ev["event_type"] == "entry" else -1
+        total_entries = 0
+        total_exits = 0
+        inconsistency_events: List[Dict] = []
+
+        for ev in events_asc:
+            if ev["event_type"] == "entry":
+                total_entries += 1
+                running_occ += 1
+            else:
+                total_exits += 1
+                if running_occ <= 0:
+                    v_ts = str(ev.get("video_timestamp") or "00:00")
+                    inconsistency_events.append(
+                        {
+                            "session_id": ev.get("session_id"),
+                            "tracking_id": ev.get("tracking_id"),
+                            "video_timestamp": v_ts,
+                            "timestamp": ev.get("timestamp"),
+                            "video_name": ev.get("video_name", ""),
+                            "message": (
+                                f"Exit detected for ID #{ev.get('tracking_id')} at {v_ts} "
+                                "while occupancy was 0."
+                            ),
+                        }
+                    )
+                    running_occ = 0
+                else:
+                    running_occ -= 1
+
             if running_occ > peak_occ:
                 peak_occ = running_occ
                 peak_time = str(ev.get("video_timestamp") or ev.get("timestamp") or "00:00")
             if running_occ < lowest_occ:
                 lowest_occ = running_occ
 
-        if session is not None:
-            max_density = int(session.get("max_detected_density", 0) or 0)
-            proc_time = float(session.get("processing_time_seconds", 0.0) or 0.0)
-            frames_proc = int(session.get("total_frames_processed", 0) or 0)
-            avg_fps = float(session.get("average_processing_fps", 0.0) or 0.0)
-            duration_sec = float(session.get("duration_seconds", 0.0) or 0.0)
+        return {
+            "initial_occupancy": initial_occ,
+            "total_entries": total_entries,
+            "total_exits": total_exits,
+            "current_occupancy": running_occ,
+            "peak_occupancy": peak_occ,
+            "peak_occupancy_timestamp": peak_time,
+            "lowest_occupancy": lowest_occ,
+            "inconsistency_count": len(inconsistency_events),
+            "inconsistency_events": inconsistency_events,
+        }
+
+    def get_statistics(self, session_id: Optional[int] = None) -> Dict:
+        """Return complete visitor analytics computed per session (never mixing sessions)."""
+        if session_id is not None:
+            session = self.get_session(session_id)
+            events_asc = list(reversed(self.get_all_events(session_id=session_id)))
+            computed = self._compute_single_session_metrics(session, events_asc)
+            initial_occ = computed["initial_occupancy"]
+            total_entries = computed["total_entries"]
+            total_exits = computed["total_exits"]
+            current_occupancy = computed["current_occupancy"]
+            peak_occ = computed["peak_occupancy"]
+            peak_time = computed["peak_occupancy_timestamp"]
+            lowest_occ = computed["lowest_occupancy"]
+            inconsistency_count = computed["inconsistency_count"]
+            inconsistency_events = computed["inconsistency_events"]
+
+            max_density = int(session.get("max_detected_density", 0) or 0) if session else 0
+            conf_thresh = float(session.get("confidence_threshold", 0.4) or 0.4) if session else 0.4
+            proc_time = float(session.get("processing_time_seconds", 0.0) or 0.0) if session else 0.0
+            frames_proc = int(session.get("total_frames_processed", 0) or 0) if session else 0
+            avg_fps = float(session.get("average_processing_fps", 0.0) or 0.0) if session else 0.0
+            duration_sec = float(session.get("duration_seconds", 0.0) or 0.0) if session else 0.0
         else:
             sessions_list = self.get_all_sessions()
+            per_session_results: List[Dict] = []
+            for sess in sessions_list:
+                sess_events = list(reversed(self.get_all_events(session_id=int(sess["id"]))))
+                per_session_results.append(self._compute_single_session_metrics(sess, sess_events))
+
+            # Also include any orphan events without session_id safely if present
+            initial_occ = sum(r["initial_occupancy"] for r in per_session_results)
+            total_entries = sum(r["total_entries"] for r in per_session_results)
+            total_exits = sum(r["total_exits"] for r in per_session_results)
+            current_occupancy = sum(r["current_occupancy"] for r in per_session_results)
+            inconsistency_events = [
+                inc for r in per_session_results for inc in r["inconsistency_events"]
+            ]
+            inconsistency_count = len(inconsistency_events)
+
+            if per_session_results:
+                peak_session = max(per_session_results, key=lambda r: r["peak_occupancy"])
+                peak_occ = peak_session["peak_occupancy"]
+                peak_time = peak_session["peak_occupancy_timestamp"]
+                lowest_occ = min(r["lowest_occupancy"] for r in per_session_results)
+            else:
+                peak_occ = 0
+                peak_time = "00:00"
+                lowest_occ = 0
+
             max_density = max(
                 (int(s.get("max_detected_density", 0) or 0) for s in sessions_list),
                 default=0,
+            )
+            conf_thresh = (
+                float(sessions_list[0].get("confidence_threshold", 0.4) or 0.4)
+                if sessions_list
+                else 0.4
             )
             proc_time = round(
                 sum(float(s.get("processing_time_seconds", 0.0) or 0.0) for s in sessions_list),
@@ -496,6 +579,12 @@ class VisitorDatabase:
                 2,
             )
 
+        net_footfall = total_entries - total_exits
+        total_movements = total_entries + total_exits
+        entry_exit_ratio = (
+            round(total_entries / total_exits, 2) if total_exits > 0 else None
+        )
+
         return {
             "initial_occupancy": initial_occ,
             "total_entries": total_entries,
@@ -508,10 +597,14 @@ class VisitorDatabase:
             "total_movements": total_movements,
             "entry_exit_ratio": entry_exit_ratio,
             "max_detected_density": max_density,
+            "inconsistency_count": inconsistency_count,
+            "inconsistency_events": inconsistency_events,
+            "confidence_threshold": conf_thresh,
             "processing_time_seconds": proc_time,
             "total_frames_processed": frames_proc,
             "average_processing_fps": avg_fps,
             "duration_seconds": duration_sec,
+            "is_cumulative": session_id is None,
         }
 
     def clear_all_data(self) -> None:

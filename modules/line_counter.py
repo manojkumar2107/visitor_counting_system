@@ -69,10 +69,13 @@ class LineCounter:
         # Counts and occupancy analytics state
         self.total_entries: int = 0
         self.total_exits: int = 0
+        self._current_occupancy: int = self.initial_occupancy
         self.peak_occupancy: int = self.initial_occupancy
         self.peak_occupancy_timestamp: str = "00:00"
         self.peak_occupancy_seconds: float = 0.0
         self.lowest_occupancy: int = self.initial_occupancy
+        self.inconsistency_count: int = 0
+        self.inconsistency_events: List[Dict] = []
         self.occupancy_history: List[Dict] = [
             {
                 "video_seconds": 0.0,
@@ -127,8 +130,8 @@ class LineCounter:
 
     @property
     def current_occupancy(self) -> int:
-        """Return Current Occupancy = Initial Occupancy + Total Entries - Total Exits."""
-        return self.initial_occupancy + self.total_entries - self.total_exits
+        """Return Current Occupancy (never negative; exits at zero are flagged)."""
+        return self._current_occupancy
 
     @property
     def net_footfall(self) -> int:
@@ -161,6 +164,8 @@ class LineCounter:
             "net_footfall": self.net_footfall,
             "total_movements": self.total_movements,
             "entry_exit_ratio": self.entry_exit_ratio,
+            "inconsistency_count": self.inconsistency_count,
+            "inconsistency_events": list(self.inconsistency_events),
         }
 
     def update(
@@ -209,18 +214,35 @@ class LineCounter:
             if (self._frame_counter - last_frame) < self.cooldown_frames:
                 continue
 
+            video_ts = format_video_timestamp(video_seconds)
             if (previous_side, current_side) == self._entry_sign_transition:
                 event_type = "entry"
                 self.total_entries += 1
+                self._current_occupancy += 1
             else:
                 event_type = "exit"
                 self.total_exits += 1
+                if self._current_occupancy <= 0:
+                    self.inconsistency_count += 1
+                    self.inconsistency_events.append(
+                        {
+                            "tracking_id": track_id,
+                            "video_timestamp": video_ts,
+                            "video_seconds": round(float(video_seconds), 2),
+                            "message": (
+                                f"Exit detected for ID #{track_id} at {video_ts} while occupancy was 0. "
+                                "Check initial occupancy or counting line direction."
+                            ),
+                        }
+                    )
+                    self._current_occupancy = 0
+                else:
+                    self._current_occupancy -= 1
 
             self._last_event_frame[track_id] = self._frame_counter
 
             # Update occupancy analytics immediately after this valid event
-            occ_now = self.current_occupancy
-            video_ts = format_video_timestamp(video_seconds)
+            occ_now = self._current_occupancy
             if occ_now > self.peak_occupancy:
                 self.peak_occupancy = occ_now
                 self.peak_occupancy_timestamp = video_ts

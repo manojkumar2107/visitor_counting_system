@@ -88,6 +88,7 @@ def process_video(
         duration_seconds=info.duration_seconds,
         processed_video_path=str(output_video_path),
         initial_occupancy=initial_occupancy,
+        confidence_threshold=confidence_threshold,
     )
 
     session_start_dt = datetime.now()
@@ -139,6 +140,7 @@ def process_video(
                     video_name=info.filename,
                     video_timestamp=ev["video_timestamp"],
                     occupancy=ev["occupancy_after"],
+                    session_id=session_id,
                 )
                 recorded_events.append(logged)
 
@@ -175,13 +177,26 @@ def process_video(
 
     stats = counter.get_statistics()
     stats["max_detected_density"] = monitor.max_detected_density
+    stats["confidence_threshold"] = round(float(confidence_threshold), 2)
     stats["processing_time_seconds"] = processing_time_seconds
     stats["total_frames_processed"] = frames_processed
     stats["average_processing_fps"] = average_processing_fps
     stats["duration_seconds"] = info.duration_seconds
 
+    all_alerts = list(monitor.alerts)
+    for inc in counter.inconsistency_events:
+        all_alerts.append(
+            {
+                "alert_type": "occupancy_inconsistency",
+                "video_timestamp": inc["video_timestamp"],
+                "video_seconds": inc["video_seconds"],
+                "tracking_id": inc["tracking_id"],
+                "details": inc["message"],
+            }
+        )
+
     database.insert_occupancy_points(session_id=session_id, points=occupancy_history)
-    database.insert_crowd_alerts(session_id=session_id, alerts=monitor.alerts)
+    database.insert_crowd_alerts(session_id=session_id, alerts=all_alerts)
     database.update_session_stats(
         session_id=session_id,
         total_entries=stats["total_entries"],
@@ -196,6 +211,8 @@ def process_video(
         total_movements=stats["total_movements"],
         entry_exit_ratio=stats["entry_exit_ratio"],
         max_detected_density=stats["max_detected_density"],
+        inconsistency_count=stats["inconsistency_count"],
+        confidence_threshold=confidence_threshold,
         processing_time_seconds=processing_time_seconds,
         total_frames_processed=frames_processed,
         average_processing_fps=average_processing_fps,
@@ -206,7 +223,7 @@ def process_video(
         "video_info": info,
         "statistics": stats,
         "occupancy_history": occupancy_history,
-        "crowd_alerts": monitor.alerts,
+        "crowd_alerts": all_alerts,
         "events": recorded_events,
         "output_video_path": str(Path(output_video_path)),
     }

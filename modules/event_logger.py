@@ -27,6 +27,7 @@ class EventLogger:
         video_name: Optional[str] = None,
         video_timestamp: Optional[str] = None,
         occupancy: Optional[int] = None,
+        session_id: Optional[int] = None,
     ) -> Dict:
         """Write a single entry/exit event as one JSON object line."""
         normalized_event = event_type.strip().lower()
@@ -40,6 +41,8 @@ class EventLogger:
             "event": normalized_event,
             "timestamp": timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if session_id is not None:
+            record["session_id"] = int(session_id)
         if video_timestamp is not None:
             record["video_timestamp"] = video_timestamp
         if occupancy is not None:
